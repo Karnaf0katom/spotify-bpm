@@ -1,0 +1,3 @@
+The PKCE login flow, token refresh, HTTP retry helper and Spotify playlist client in
+spotify_bpm/{auth,http,spotify}.py are adapted from "music-buddy" (MIT License,
+Copyright (c) 2026 music-buddy contributors).

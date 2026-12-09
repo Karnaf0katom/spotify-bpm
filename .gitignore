@@ -1,0 +1,17 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+venv/
+.pytest_cache/
+# never commit credentials, tokens, caches or exports of someone's playlists
+token.json
+pkce_pending.json
+config.json
+bpm-cache.json
+.env
+.env.*
+*.csv
+*.local.json
