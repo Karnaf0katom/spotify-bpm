@@ -16,6 +16,15 @@ from .errors import BpmError
 
 USER_AGENT = f"spotify-bpm/{__version__} (+https://github.com/Karnaf0katom/spotify-bpm)"
 RETRY_STATUSES = {429, 500, 502, 503, 504}
+SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
+
+
+class UncertainWrite(BpmError):
+    """A non-idempotent request (POST) timed out or got a 5xx: it may or may not have been applied.
+    Callers must read back and verify before retrying."""
+
+    def __init__(self, url: str, why: str):
+        super().__init__("uncertain_write", f"write to {url.split('?')[0]} may or may not have succeeded ({why})")
 
 
 class HttpError(BpmError):
@@ -70,6 +79,7 @@ class Http:
             data = json.dumps(json_body).encode()
             hdrs["Content-Type"] = "application/json"
         attempt = 0
+        safe = method.upper() in SAFE_METHODS
         while True:
             self._space()
             req = urllib.request.Request(url, data=data, method=method, headers=hdrs)
@@ -78,6 +88,9 @@ class Http:
                     return r.status, dict(r.headers), r.read()
             except urllib.error.HTTPError as e:
                 body = e.read().decode("utf-8", "replace") if e.fp else ""
+                if not safe and e.code != 429 and e.code >= 500:
+                    # the server may have applied the write before failing: never blindly retry
+                    raise UncertainWrite(url, f"HTTP {e.code}") from None
                 if e.code in RETRY_STATUSES and attempt < self.retries:
                     delay = _retry_after(e.headers, 2 ** attempt)
                     if delay > self.max_retry_after:
@@ -86,12 +99,14 @@ class Http:
                     attempt += 1
                     continue
                 raise HttpError(e.code, url, body) from None
-            except urllib.error.URLError as e:
+            except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
+                if not safe:
+                    raise UncertainWrite(url, str(getattr(e, "reason", e))) from None
                 if attempt < self.retries:
                     self.sleep(2 ** attempt)
                     attempt += 1
                     continue
-                raise BpmError("network", f"network error for {url.split('?')[0]}: {e.reason}") from None
+                raise BpmError("network", f"network error for {url.split('?')[0]}: {getattr(e, 'reason', e)}") from None
 
     def get_json(self, url: str, params: Optional[dict] = None,
                  headers: Optional[dict] = None) -> Any:
