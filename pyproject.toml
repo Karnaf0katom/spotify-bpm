@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "spotify-bpm"
-version = "0.1.0"
-description = "Sort and split Spotify playlists by BPM (slow to fast), with Deezer / GetSongBPM / local tempo detection. CLI + MCP server."
+version = "0.2.0"
+description = "Sort and split Spotify playlists by BPM (slow to fast), using ReccoBeats / GetSongBPM / AcousticBrainz data or local tempo detection on your own audio. CLI + read-only MCP server."
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
@@ -19,7 +19,9 @@ classifiers = [
 
 [project.optional-dependencies]
 detect = ["numpy"]
-dev = ["pytest", "numpy"]
+beat = ["numpy", "beat_this", "torch", "soxr", "soundfile"]
+bench = ["numpy", "mido"]
+dev = ["pytest", "numpy", "mido"]
 
 [project.scripts]
 spotify-bpm = "spotify_bpm.cli:main"

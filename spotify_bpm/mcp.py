@@ -1,6 +1,13 @@
-"""Minimal stdio MCP server (JSON-RPC, newline-delimited). Writes require confirm=true."""
+"""Minimal stdio MCP server (JSON-RPC, newline-delimited). READ-ONLY since v0.2.
+
+Spotify's Developer Policy (effective 7 January 2027), section III.3: "Do not create an agent or
+assistant (including any AI agent or AI assistant) or any SDA that enables a user to control Spotify
+with their voice, eyes, haptics, or any other gesture or biological output". So this server never
+writes to Spotify (no playlist creation, no confirm=true path) and refuses to start on or after
+2027-01-07. Creating playlists is done by the human with the CLI (`spotify-bpm sort ... --apply`)."""
 from __future__ import annotations
 
+import datetime
 import json
 import sys
 from typing import Optional
@@ -17,11 +24,11 @@ _COMMON = {
     "range": {"type": "string", "description": "Fold half/double tempo into LO-HI, e.g. 80-160"},
     "max_rows": {"type": "integer", "description": "Max rows returned per list (default 60)"},
 }
-_WRITE = {
-    "confirm": {"type": "boolean", "description": "Must be true to create the NEW playlist(s). Otherwise dry run."},
-    "name": {"type": "string", "description": "Name for the new playlist"},
-    "public": {"type": "boolean"},
-}
+POLICY_DATE = datetime.date(2027, 1, 7)
+POLICY_MSG = ("spotify-bpm's MCP server is disabled from 2027-01-07: Spotify's Developer Policy III.3 says "
+              "'Do not create an agent or assistant (including any AI agent or AI assistant) ...'. Use the "
+              "spotify-bpm CLI yourself instead.")
+_WRITE = {"name": {"type": "string", "description": "Name the user would give the new playlist"}}
 
 
 def _schema(extra: dict, required=("playlist",)) -> dict:
@@ -31,20 +38,24 @@ def _schema(extra: dict, required=("playlist",)) -> dict:
 TOOLS = {
     "playlists": ("List the user's playlists (id, name, owner).", {"type": "object", "properties": {}}),
     "scan": ("Read a playlist and show every track's BPM and where it came from. Never writes.", _schema({})),
-    "sort": ("Plan (and with confirm=true create) a NEW playlist sorted by BPM. Default slow to fast; desc=true for fast to slow. The source playlist is never modified.",
+    "sort": ("Plan (dry run only) a NEW playlist sorted by BPM. Default slow to fast; desc=true for fast to slow. This server never writes to Spotify; the user creates it with the CLI and --apply.",
              _schema({**_WRITE, "desc": {"type": "boolean"}, "drop_unknown": {"type": "boolean"}})),
-    "group": ("Plan/create ONE new playlist with tracks grouped by BPM bucket. Give buckets ('90-110,110-130,130+') or step.",
+    "group": ("Plan (dry run) ONE new playlist with tracks grouped by BPM bucket. Give buckets ('90-110,110-130,130+') or step.",
               _schema({**_WRITE, "buckets": {"type": "string"}, "step": {"type": "number"}})),
-    "split": ("Plan/create one NEW playlist per BPM bucket. Give buckets or step.",
+    "split": ("Plan (dry run) one NEW playlist per BPM bucket. Give buckets or step.",
               _schema({**_WRITE, "buckets": {"type": "string"}, "step": {"type": "number"},
                        "include_unknown": {"type": "boolean"}, "min_tracks": {"type": "integer"}})),
-    "filter": ("Plan/create a NEW playlist with only tracks within min..max BPM.",
+    "filter": ("Plan (dry run) a NEW playlist with only tracks within min..max BPM.",
                _schema({**_WRITE, "min": {"type": "number"}, "max": {"type": "number"}, "desc": {"type": "boolean"}})),
 }
 
 
 def _trim(rows: list, n: int) -> list:
-    return [{k: r[k] for k in ("pos", "title", "artist", "bpm", "source")} for r in rows[:n]]
+    return [{k: r.get(k) for k in ("pos", "title", "artist", "bpm", "source", "confidence", "reason")} for r in rows[:n]]
+
+
+def policy_blocked(today: Optional[datetime.date] = None) -> bool:
+    return (today or datetime.date.today()) >= POLICY_DATE
 
 
 def call_tool(name: str, args: dict, client: Optional[SpotifyClient] = None) -> dict:
@@ -57,18 +68,16 @@ def call_tool(name: str, args: dict, client: Optional[SpotifyClient] = None) -> 
                 drop_unknown=bool(args.get("drop_unknown")), buckets=args.get("buckets"), step=args.get("step"),
                 include_unknown=bool(args.get("include_unknown")), min_bpm=args.get("min"), max_bpm=args.get("max"),
                 name=args.get("name"), public=bool(args.get("public")), min_tracks=int(args.get("min_tracks") or 1))
-    confirm = bool(args.get("confirm"))
     n = int(args.get("max_rows") or 60)
-    res = core.execute(name, args["playlist"], o, apply=(confirm and name != "scan"), client=client)
+    res = core.execute(name, args["playlist"], o, apply=False, client=client)   # never writes
     out = {"playlist": res["playlist"]["name"], "coverage": res["coverage"], "skipped": len(res["skipped"]),
            "applied": res["applied"]}
     if name == "scan":
         out["rows"] = _trim(res["rows"], n)
     else:
         out["plans"] = [{"name": p["name"], "tracks": p["tracks"], "preview": _trim(p["rows"], n)} for p in res["plans"]]
-        out["created"] = res["created"]
-        if not confirm:
-            out["note"] = "DRY RUN - nothing created. Ask the user, then call again with confirm=true."
+        out["note"] = ("DRY RUN - this server never writes to Spotify. To create it, the user runs: "
+                       f"spotify-bpm {name} <playlist> ... --apply")
     return out
 
 
@@ -104,8 +113,11 @@ def handle(msg: dict, client: Optional[SpotifyClient] = None) -> Optional[dict]:
     return _error(id_, -32601, f"Method not found: {method}")
 
 
-def serve(stdin=None, stdout=None) -> int:
+def serve(stdin=None, stdout=None, today: Optional[datetime.date] = None) -> int:
     stdin, stdout = stdin or sys.stdin, stdout or sys.stdout
+    if policy_blocked(today):
+        sys.stderr.write(POLICY_MSG + "\n")
+        return 3
     for line in stdin:
         line = line.strip()
         if not line:

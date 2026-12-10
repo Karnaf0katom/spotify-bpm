@@ -12,7 +12,9 @@ from .core import Options
 from .errors import BpmError
 from .spotify import SpotifyClient
 
-CSV_FIELDS = ["order", "pos", "title", "artist", "album", "bpm", "bpm_raw", "source", "cached", "isrc", "uri"]
+CSV_FIELDS = ["order", "pos", "title", "artist", "album", "bpm", "bpm_raw", "fold_factor", "source", "confidence",
+              "cached", "reason", "alternatives", "match", "selection_reason", "analysis_scope", "variability",
+              "isrc", "uri"]
 
 
 def eprint(*a, **kw):
@@ -29,10 +31,35 @@ def fmt_bpm(r: dict) -> str:
 
 
 def print_rows(rows: list, start: int = 1) -> None:
-    print(f"{'#':>4}  {'BPM':>5}  {'source':<10}  {'title':<38}  artist")
+    print(f"{'#':>4}  {'BPM':>6}  {'source':<12} {'conf':<6}  {'title':<36}  {'artist':<26}  note")
     for i, r in enumerate(rows, start):
         src = (r["source"] or "-") + ("*" if r["cached"] and r["source"] else "")
-        print(f"{i:>4}  {fmt_bpm(r):>5}  {src:<10}  {_clip(r['title'], 38):<38}  {_clip(r['artist'], 34)}")
+        note = r.get("reason") or ""
+        if r.get("fold_factor") and r["fold_factor"] != 1:
+            note = (f"folded x{r['fold_factor']:g} from {r['bpm_raw']:g}" + ("; " + note if note else ""))
+        print(f"{i:>4}  {fmt_bpm(r):>6}  {src:<12} {(r.get('confidence') or '-'):<6}  {_clip(r['title'], 36):<36}  "
+              f"{_clip(r['artist'], 26):<26}  {_clip(note, 60)}")
+
+
+def print_explain(rows: list) -> None:
+    for i, r in enumerate(rows, 1):
+        head = f"{r['bpm']:g} BPM" if r["bpm"] else "unknown BPM"
+        print(f"\n[{i}] {r['artist']} - {r['title']}  ->  {head}"
+              + (f"  ({r['source']}, {r['confidence']} confidence)" if r["source"] else ""))
+        if r.get("fold_factor") and r["fold_factor"] != 1:
+            print(f"     folded x{r['fold_factor']:g} from raw {r['bpm_raw']:g} by --range")
+        if r.get("match"):
+            print(f"     matched: {r['match']}")
+        if r.get("selection_reason"):
+            print(f"     why: {r['selection_reason']}")
+        if r.get("alternatives"):
+            print(f"     alternatives: {r['alternatives']}")
+        for e in r.get("evidence") or []:
+            if e.get("bpm"):
+                extra = f" ({e.get('confidence')}, {e.get('analysis_scope')})"
+                print(f"     - {e['source']}: {e['bpm']:g}{extra}" + (f" - {e['detail']}" if e.get("detail") else ""))
+            else:
+                print(f"     - {e['source']}: {e.get('reason') or 'no result'}" + (f" ({_clip(e['detail'], 70)})" if e.get("detail") else ""))
 
 
 def write_csv(path: str, rows: list) -> None:
@@ -48,6 +75,10 @@ def print_coverage(res: dict) -> None:
     srcs = ", ".join(f"{k}: {v}" for k, v in sorted(c["by_source"].items()))
     rng = f" (folded into {res['range']})" if res.get("range") else ""
     print(f"\n{c['with_bpm']}/{c['total']} tracks have a BPM{rng}  [{srcs}]  (* = from cache)")
+    if c.get("by_confidence"):
+        print("confidence: " + ", ".join(f"{k}: {v}" for k, v in sorted(c["by_confidence"].items())))
+    if c.get("unknown_reasons"):
+        print("no BPM because: " + ", ".join(f"{k}: {v}" for k, v in sorted(c["unknown_reasons"].items())))
     if res["skipped"]:
         print(f"{len(res['skipped'])} item(s) skipped (local files / episodes / unavailable).")
 
@@ -56,7 +87,10 @@ def _options(a: argparse.Namespace) -> Options:
     return Options(
         detect=getattr(a, "detect", False), range=getattr(a, "range", None),
         getsongbpm_key=getattr(a, "getsongbpm_key", None), use_cache=not getattr(a, "no_cache", False),
-        workers=getattr(a, "workers", 4), desc=getattr(a, "desc", False),
+        workers=getattr(a, "workers", 2), reccobeats=not getattr(a, "no_reccobeats", False),
+        acousticbrainz=getattr(a, "acousticbrainz", False), deezer=getattr(a, "deezer", False),
+        audio_map=getattr(a, "audio_map", None), detector=getattr(a, "detector", "numpy"),
+        min_confidence=getattr(a, "min_confidence", "low"), desc=getattr(a, "desc", False),
         drop_unknown=getattr(a, "drop_unknown", False), buckets=getattr(a, "buckets", None),
         step=getattr(a, "step", None), include_unknown=getattr(a, "include_unknown", False),
         min_bpm=getattr(a, "min", None), max_bpm=getattr(a, "max", None), name=getattr(a, "name", None),
@@ -114,11 +148,11 @@ def cmd_op(a) -> int:
 
     res = core.execute(a.cmd, a.playlist, o, apply=apply, progress=progress)
     if a.json:
-        print(json.dumps({k: v for k, v in res.items() if k != "rows" or a.cmd == "scan"}, indent=1))
+        print(json.dumps({k: v for k, v in res.items() if k != "rows" or a.cmd == "scan"}, indent=1, default=str))
     else:
         print(f"Playlist: {res['playlist']['name']}  ({res['playlist'].get('url')})")
         if a.cmd == "scan":
-            print_rows(res["rows"])
+            (print_explain if getattr(a, "explain", False) else print_rows)(res["rows"])
         for p in res["plans"]:
             print(f"\n== {p['name']}  ({p['tracks']} tracks)")
             print_rows(p["rows"][: a.show if a.show else None])
@@ -131,7 +165,7 @@ def cmd_op(a) -> int:
         eprint(f"wrote {a.csv} ({len(rows)} rows)")
     if getattr(a, "export_json", None) and a.cmd == "scan":
         with open(a.export_json, "w", encoding="utf-8") as f:
-            json.dump(res["rows"], f, indent=1)
+            json.dump(res["rows"], f, indent=1, default=str)
         eprint(f"wrote {a.export_json}")
     if a.cmd != "scan" and not a.json:
         if res["applied"]:
@@ -170,6 +204,23 @@ def cmd_cache(a) -> int:
     return 0
 
 
+def cmd_override(a) -> int:
+    from . import overrides
+    if a.list:
+        print(json.dumps(overrides.load(), indent=1, ensure_ascii=False))
+        return 0
+    if not a.track:
+        raise BpmError("need_track", "Give a Spotify track URL/URI/ID.")
+    if a.clear:
+        print("removed" if overrides.clear_override(a.track) else "no override for that track")
+        return 0
+    if a.bpm is None:
+        raise BpmError("need_bpm", "Give --bpm X (or --clear).")
+    o = overrides.set_override(a.track, a.bpm, a.lock, note=a.note or "")
+    print(f"override saved: {o['track_id']} = {o['bpm']:g} BPM" + (" (locked)" if o["locked"] else " (unlocked fallback)"))
+    return 0
+
+
 def cmd_mcp(a) -> int:
     from .mcp import serve
     return serve()
@@ -178,12 +229,22 @@ def cmd_mcp(a) -> int:
 # ---- parser -------------------------------------------------------------------------------------
 def _common(p, write: bool = False, order: bool = True):
     p.add_argument("playlist", help="playlist URL, spotify: URI, ID, or name")
-    p.add_argument("--detect", action="store_true",
-                   help="last resort: estimate tempo from Deezer's 30s preview (needs ffmpeg + numpy)")
+    p.add_argument("--audio-map", metavar="FILE",
+                   help="CSV/JSON mapping Spotify track IDs to YOUR audio files; enables local detection")
+    p.add_argument("--detector", choices=["numpy", "beatthis"], default="numpy",
+                   help="local detection backend (beatthis needs the [beat] extra)")
+    p.add_argument("--min-confidence", choices=["low", "medium", "high"], default="low",
+                   help="treat BPMs below this confidence as unknown (default low = accept all)")
+    p.add_argument("--no-reccobeats", action="store_true", help="skip the ReccoBeats lookup")
+    p.add_argument("--acousticbrainz", action="store_true",
+                   help="also try MusicBrainz -> AcousticBrainz (CC0, historical; 1 request/s)")
+    p.add_argument("--deezer", action="store_true",
+                   help="also read Deezer's bpm metadata field (opt-in; read the README note on Deezer's terms)")
+    p.add_argument("--detect", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--range", metavar="LO-HI", help="fold half/double tempo into this range, e.g. 80-160")
     p.add_argument("--getsongbpm-key", help="GetSongBPM API key (or env GETSONGBPM_API_KEY)")
     p.add_argument("--no-cache", action="store_true", help="ignore and don't write the local BPM cache")
-    p.add_argument("--workers", type=int, default=4, help="parallel BPM lookups (default 4)")
+    p.add_argument("--workers", type=int, default=2, help="parallel local analyses (default 2)")
     p.add_argument("--csv", metavar="FILE", help="write the result as CSV")
     p.add_argument("--json", action="store_true", help="print JSON instead of a table")
     p.add_argument("--show", type=int, default=0, metavar="N", help="only print the first N rows of each plan")
@@ -215,7 +276,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("scan", help="show tracks with BPM + source; export CSV/JSON")
     _common(p)
-    p.add_argument("--export-json", metavar="FILE", help="also write rows as JSON")
+    p.add_argument("--export-json", metavar="FILE", help="also write rows (with all evidence) as JSON")
+    p.add_argument("--explain", action="store_true",
+                   help="per track: source, matched recording, why, alternatives, confidence, failures")
     p.set_defaults(fn=cmd_op)
 
     p = sub.add_parser("sort", help="new playlist sorted by BPM - slow to fast by default")
@@ -249,10 +312,18 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("key", nargs="?")
     p.add_argument("value", nargs="?")
     p.set_defaults(fn=cmd_config)
+    p = sub.add_parser("override", help="pin a BPM for one track: override <track> --bpm X [--lock]")
+    p.add_argument("track", nargs="?", help="Spotify track URL / URI / ID")
+    p.add_argument("--bpm", type=float)
+    p.add_argument("--lock", action="store_true", help="always win over every source (else: fallback only)")
+    p.add_argument("--note", help="free text, e.g. 'tapped by hand'")
+    p.add_argument("--clear", action="store_true", help="remove the override")
+    p.add_argument("--list", action="store_true", help="list all overrides")
+    p.set_defaults(fn=cmd_override)
     p = sub.add_parser("cache", help="BPM cache: stats | clear")
     p.add_argument("action", choices=["stats", "clear"])
     p.set_defaults(fn=cmd_cache)
-    sub.add_parser("mcp", help="run as an MCP server on stdio").set_defaults(fn=cmd_mcp)
+    sub.add_parser("mcp", help="read-only MCP server on stdio (disabled from 2027-01-07, see README)").set_defaults(fn=cmd_mcp)
     return ap
 
 

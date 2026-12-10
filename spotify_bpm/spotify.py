@@ -12,7 +12,7 @@ from typing import Any, Callable, Optional
 
 from . import auth
 from .errors import BpmError
-from .http import Http, HttpError
+from .http import Http, HttpError, UncertainWrite
 
 API = "https://api.spotify.com/v1"
 
@@ -65,6 +65,8 @@ class SpotifyClient:
             hdrs = {"Authorization": "Bearer " + self._access_token(force=attempt == 1)}
             try:
                 _, _, raw = self.http.request(method, url, params=params, headers=hdrs, json_body=body)
+            except UncertainWrite:
+                raise
             except HttpError as e:
                 if e.status == 401 and attempt == 0:
                     continue
@@ -131,21 +133,56 @@ class SpotifyClient:
         return tracks, skipped
 
     # ---- writes (new playlists only)
+    def _owned_with_name(self, name: str) -> list:
+        me = self.me().get("id")
+        return [p for p in self.playlists() if p.get("owner") == me and (p.get("name") or "") == name]
+
     def create_playlist(self, name: str, description: str = "", public: bool = False) -> dict:
-        p = self._call("POST", "/me/playlists",
-                       body={"name": name, "description": description, "public": bool(public)}) or {}
+        before = {p["id"] for p in self._owned_with_name(name)}
+        body = {"name": name, "description": description, "public": bool(public)}
+        for attempt in (0, 1):
+            try:
+                p = self._call("POST", "/me/playlists", body=body) or {}
+                break
+            except UncertainWrite:
+                # read back: did the create land? adopt it instead of creating a second copy
+                new = [x for x in self._owned_with_name(name) if x["id"] not in before]
+                if len(new) == 1:
+                    p = {"id": new[0]["id"], "name": name, "uri": new[0].get("uri"),
+                         "external_urls": {"spotify": new[0].get("url")}}
+                    break
+                if new or attempt == 1:
+                    raise BpmError("uncertain_write", f"Could not verify whether playlist {name!r} was created; "
+                                                      "check Spotify before retrying.") from None
         if not p.get("id"):
             raise BpmError("create_failed", "Spotify did not return a playlist id.")
         self.created.add(p["id"])
         return {"id": p["id"], "name": p.get("name"), "uri": p.get("uri"),
                 "url": (p.get("external_urls") or {}).get("spotify")}
 
+    def _count(self, playlist_id: str) -> int:
+        d = self._call("GET", f"/playlists/{playlist_id}/items", {"limit": 1, "fields": "total"}) or {}
+        return int(d.get("total") or 0)
+
     def add_to_new_playlist(self, playlist_id: str, uris: list) -> None:
         if playlist_id not in self.created:
             raise BpmError("refused", "Refusing to modify a playlist this tool did not create.")
         uris = list(uris)
+        done = 0
         for i in range(0, len(uris), 100):
-            self._call("POST", f"/playlists/{playlist_id}/items", body={"uris": uris[i:i + 100]})
+            chunk = uris[i:i + 100]
+            for attempt in (0, 1):
+                try:
+                    self._call("POST", f"/playlists/{playlist_id}/items", body={"uris": chunk})
+                    break
+                except UncertainWrite:
+                    n = self._count(playlist_id)          # read back before any retry
+                    if n == done + len(chunk):
+                        break                              # it landed
+                    if n != done or attempt == 1:
+                        raise BpmError("partial_write", f"Playlist {playlist_id} has {n} tracks, expected "
+                                                        f"{done} or {done + len(chunk)}; not retrying.") from None
+            done += len(chunk)
 
 
 def _friendly(e: HttpError) -> BpmError:

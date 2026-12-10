@@ -10,8 +10,8 @@ from .buckets import bucket_index, bucket_label, parse_buckets, parse_range, ste
 from .cache import BpmCache
 from .errors import BpmError
 from .refs import find_by_name, parse_playlist_id
-from .resolve import Resolver, make_rows
-from .sources import Deezer, GetSongBPM
+from .resolve import LocalDetector, Resolver, make_rows
+from .sources import AcousticBrainz, DeezerMeta, GetSongBPM, ReccoBeats
 from .spotify import SpotifyClient
 
 OPS = ("scan", "sort", "group", "split", "filter")
@@ -19,11 +19,17 @@ OPS = ("scan", "sort", "group", "split", "filter")
 
 @dataclass
 class Options:
-    detect: bool = False
+    detect: bool = False                 # v1 flag; v2 detects only on --audio-map files
     range: Optional[str] = None          # "80-160"
     getsongbpm_key: Optional[str] = None
     use_cache: bool = True
-    workers: int = 4
+    workers: int = 2
+    reccobeats: bool = True
+    acousticbrainz: bool = False
+    deezer: bool = False                 # opt-in metadata only (see README: Deezer terms)
+    audio_map: Optional[str] = None
+    detector: str = "numpy"              # numpy | beatthis
+    min_confidence: str = "low"
     desc: bool = False                   # sort: fast -> slow
     drop_unknown: bool = False           # sort/filter: leave tracks without BPM out of the new playlist
     buckets: Optional[str] = None
@@ -49,9 +55,27 @@ def getsongbpm_key(explicit: Optional[str] = None) -> Optional[str]:
 
 
 def build_resolver(o: Options) -> Resolver:
+    from . import overrides
+    from .audiomap import load_audio_map
+    if o.detect and not o.audio_map:
+        raise BpmError("detect_needs_audio", "--detect no longer downloads Deezer previews (Deezer's developer "
+                       "terms forbid it). Give your own audio files with --audio-map FILE instead.")
+    if o.min_confidence not in ("low", "medium", "high"):
+        raise BpmError("bad_confidence", "--min-confidence must be low, medium or high.")
+    providers = []
+    if o.reccobeats:
+        providers.append(ReccoBeats())
     key = getsongbpm_key(o.getsongbpm_key)
-    return Resolver(cache=BpmCache(enabled=o.use_cache), deezer=Deezer(),
-                    getsongbpm=GetSongBPM(key) if key else None, detect=o.detect, workers=o.workers)
+    if key:
+        providers.append(GetSongBPM(key))
+    if o.acousticbrainz:
+        providers.append(AcousticBrainz())
+    if o.deezer:
+        providers.append(DeezerMeta())
+    if o.audio_map:
+        providers.append(LocalDetector(load_audio_map(o.audio_map), backend=o.detector, workers=o.workers))
+    return Resolver(providers, cache=BpmCache(enabled=o.use_cache), overrides=overrides.load(),
+                    min_confidence=o.min_confidence)
 
 
 def resolve_playlist(client: SpotifyClient, ref: str) -> dict:
@@ -128,9 +152,19 @@ def coverage(rows: list) -> dict:
     for r in rows:
         k = r["source"] or "none"
         by[k] = by.get(k, 0) + 1
+    conf: dict = {}
+    reasons: dict = {}
+    for r in rows:
+        if r["bpm"]:
+            conf[r["confidence"]] = conf.get(r["confidence"], 0) + 1
+        else:
+            for part in (r.get("reason") or "unknown").split("; "):
+                code = part.split(":")[-1]
+                reasons[code] = reasons.get(code, 0) + 1
     return {"total": len(rows), "with_bpm": sum(1 for r in rows if r["bpm"]),
             "without_bpm": sum(1 for r in rows if not r["bpm"]),
-            "from_cache": sum(1 for r in rows if r["cached"] and r["bpm"]), "by_source": by}
+            "from_cache": sum(1 for r in rows if r["cached"] and r["bpm"]), "by_source": by,
+            "by_confidence": conf, "unknown_reasons": reasons}
 
 
 # ---- applying (NEW playlists only) ------------------------------------------------------------

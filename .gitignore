@@ -15,3 +15,14 @@ bpm-cache.json
 .env.*
 *.csv
 *.local.json
+overrides.json
+bpm-cache-v2.json
+# benchmark audio / results (audio is never committed)
+bench-data/
+*.wav
+*.mp3
+*.flac
+*.ogg
+*.m4a
+*.ckpt
+results-*.json

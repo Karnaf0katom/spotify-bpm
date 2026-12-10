@@ -12,10 +12,9 @@ from spotify_bpm.errors import BpmError
 from spotify_bpm.http import Http
 from spotify_bpm.refs import find_by_name, parse_playlist_id
 from spotify_bpm.resolve import Resolver, make_rows
-from spotify_bpm.sources import Deezer, GetSongBPM
 from spotify_bpm.spotify import SpotifyClient, Track
 
-PID = "1UWIaRtU9tJYSU7CZ8QipQ"
+PID = "37i9dQZF1DXcBWIGoYBM5M"
 
 
 # ---------------- playlist id parsing ----------------
@@ -100,137 +99,43 @@ def test_step_buckets():
         step_buckets([100], 0)
 
 
-# ---------------- fake network ----------------
-class FakeDeezer(Deezer):
-    """In-memory Deezer. tracks: dict id -> track object; isrc map; search results."""
+# ---------------- fake providers ----------------
+from spotify_bpm.evidence import Evidence
+from spotify_bpm import evidence as ev
+from spotify_bpm.sources import Provider
 
-    def __init__(self, by_isrc=None, searches=None, tracks=None):
-        self._isrc = by_isrc or {}
-        self._search = searches or []
-        self._tracks = tracks or {}
+
+class FakeProvider(Provider):
+    def __init__(self, name, table, version="1", confidence="medium"):
+        self.name, self.table, self.version, self.conf = name, table, version, confidence
         self.calls = []
-        self.http = Http()
 
-    def by_isrc(self, isrc):
-        self.calls.append(("isrc", isrc))
-        return self._isrc.get(isrc)
-
-    def by_id(self, track_id):
-        self.calls.append(("id", track_id))
-        return self._tracks.get(track_id)
-
-    def _get(self, path, params=None):
-        self.calls.append(("get", path))
-        return {"data": self._search}
+    def lookup_many(self, tracks):
+        self.calls.append([t.id for t in tracks])
+        out = {}
+        for t in tracks:
+            b = self.table.get(t.id)
+            out[t.id] = Evidence(self.name, bpm=b, confidence=self.conf, version=self.version) if b else \
+                ev.fail(self.name, ev.NO_MATCH, version=self.version)
+        return out
 
 
-def tr(title, artist, isrc=None, pos=1, dur=200000):
-    return Track(uri=f"spotify:track:{title}", id=title, title=title, artists=[artist], isrc=isrc,
+def tr(title, artist, isrc=None, pos=1, dur=200000, tid=None):
+    return Track(uri=f"spotify:track:{tid or title}", id=tid or title, title=title, artists=[artist], isrc=isrc,
                  duration_ms=dur, position=pos)
 
 
-def test_resolve_prefers_isrc_then_search():
-    dz = FakeDeezer(by_isrc={"ISRC1": {"id": 1, "bpm": 123.4, "preview": "p"}})
-    r = Resolver(deezer=dz, workers=1)
-    res = r.resolve(tr("A", "X", "ISRC1"))
-    assert (res.bpm, res.source, res.cached) == (123.4, "deezer", False)
-    assert all(c[0] != "get" for c in dz.calls)            # no name search needed
-
-
-def test_resolve_ignores_zero_bpm_and_falls_back_to_search():
-    dz = FakeDeezer(by_isrc={"I": {"id": 1, "bpm": 0, "title": "Song"}},
-                    searches=[{"id": 2, "title": "Song", "artist": {"name": "Artist"}, "duration": 200}],
-                    tracks={2: {"id": 2, "bpm": 98.0}})
-    res = Resolver(deezer=dz, workers=1).resolve(tr("Song", "Artist", "I"))
-    assert res.bpm == 98.0 and res.source == "deezer"
-
-
-def test_resolve_search_rejects_wrong_artist_title_and_duration():
-    cands = [{"id": 1, "title": "Song", "artist": {"name": "Somebody Else"}, "duration": 200},
-             {"id": 2, "title": "Different Thing", "artist": {"name": "Artist"}, "duration": 200},
-             {"id": 3, "title": "Song", "artist": {"name": "Artist"}, "duration": 400}]
-    dz = FakeDeezer(searches=cands, tracks={i: {"id": i, "bpm": 100} for i in (1, 2, 3)})
-    assert Resolver(deezer=dz, workers=1).resolve(tr("Song", "Artist")).bpm is None
-
-
-def test_resolve_search_cleans_remaster_suffix():
-    dz = FakeDeezer(searches=[{"id": 5, "title": "Song", "artist": {"name": "The Artist"}, "duration": 200}],
-                    tracks={5: {"id": 5, "bpm": 111}})
-    res = Resolver(deezer=dz, workers=1).resolve(tr("Song - 2011 Remaster", "Artist"))
-    assert res.bpm == 111
-
-
-def test_cache_hit_skips_network_and_keeps_source(tmp_path):
-    cache = BpmCache(tmp_path / "c.json")
-    dz = FakeDeezer(by_isrc={"I": {"id": 1, "bpm": 140}})
-    r = Resolver(cache=cache, deezer=dz, workers=1)
-    first = r.resolve(tr("A", "X", "I"))
-    n = len(dz.calls)
-    second = r.resolve(tr("A", "X", "I"))
-    assert len(dz.calls) == n
-    assert (second.bpm, second.source, second.cached) == (140, "deezer", True) and not first.cached
-    cache.save()
-    assert BpmCache(tmp_path / "c.json").get("isrc:I")["bpm"] == 140      # persisted
-
-
-def test_negative_cache_and_detect_retry(tmp_path):
-    cache = BpmCache(tmp_path / "c.json")
-    dz = FakeDeezer(by_isrc={"I": {"id": 1, "bpm": 0, "preview": "http://p"}})
-    r = Resolver(cache=cache, deezer=dz, workers=1)
-    assert r.resolve(tr("A", "X", "I")).bpm is None
-    n = len(dz.calls)
-    assert r.resolve(tr("A", "X", "I")).bpm is None
-    assert len(dz.calls) == n                                  # miss remembered, no new lookups
-    r2 = Resolver(cache=cache, deezer=dz, detect=True, detector=lambda b: 128.0,
-                  downloader=lambda url: b"mp3", workers=1)
-    res = r2.resolve(tr("A", "X", "I"))                        # --detect gets another chance
-    assert (res.bpm, res.source) == (128.0, "detect")
-
-
-def test_detect_only_when_deezer_has_nothing():
-    dz = FakeDeezer(by_isrc={"I": {"id": 1, "bpm": 90, "preview": "p"}})
-    r = Resolver(deezer=dz, detect=True, detector=lambda b: 1 / 0, downloader=lambda u: b"", workers=1)
-    assert r.resolve(tr("A", "X", "I")).source == "deezer"
-
-
-def test_getsongbpm_used_when_deezer_misses():
-    class G(GetSongBPM):
-        def __init__(self):
-            self.key = "k"
-
-        def lookup(self, artist, title, artists=None):
-            return 101.0
-    res = Resolver(deezer=FakeDeezer(), getsongbpm=G(), workers=1).resolve(tr("Song", "Artist"))
-    assert (res.bpm, res.source) == (101.0, "getsongbpm")
-
-
-def test_getsongbpm_parsing():
-    class H:
-        def get_json(self, url, params=None, headers=None):
-            return {"search": [{"song_title": "Other", "artist": {"name": "Artist"}, "tempo": "50"},
-                               {"song_title": "Song", "artist": {"name": "Artist"}, "tempo": "117"}]}
-    assert GetSongBPM("k", http=H()).lookup("Artist", "Song") == 117.0
-
-
-def test_resolve_survives_network_errors():
-    class Boom(FakeDeezer):
-        def by_isrc(self, isrc):
-            raise BpmError("network", "down")
-    res = Resolver(deezer=Boom(), workers=1).resolve(tr("A", "X", "I"))
-    assert res.bpm is None and "down" in res.note
-
-
 def test_make_rows_folds_range_but_keeps_raw():
-    t = [tr("A", "X")]
-    from spotify_bpm.resolve import BpmResult
-    rows = make_rows(t, [BpmResult(60.0, "deezer")], (80, 160))
-    assert rows[0]["bpm"] == 120 and rows[0]["bpm_raw"] == 60.0
+    from spotify_bpm.resolve import TrackResult
+    rows = make_rows([tr("A", "X")], [TrackResult(chosen=Evidence("reccobeats", bpm=60.0))], (80, 160))
+    assert rows[0]["bpm"] == 120 and rows[0]["bpm_raw"] == 60.0 and rows[0]["fold_factor"] == 2.0
 
 
 # ---------------- sorting / planning ----------------
 def rows_of(*bpms):
     return [{"pos": i + 1, "uri": f"u{i}", "title": f"t{i}", "artist": "a", "album": "", "isrc": "", "bpm": b,
-             "bpm_raw": b, "source": "deezer" if b else "", "cached": False} for i, b in enumerate(bpms)]
+             "bpm_raw": b, "source": "reccobeats" if b else "", "confidence": "medium" if b else "",
+             "reason": "" if b else "reccobeats:no_match", "cached": False} for i, b in enumerate(bpms)]
 
 
 def test_sort_default_is_slow_to_fast_unknown_last_stable():
@@ -273,7 +178,8 @@ def test_coverage():
     rows[0]["cached"] = True
     c = core.coverage(rows)
     assert c["with_bpm"] == 2 and c["without_bpm"] == 1 and c["from_cache"] == 1
-    assert c["by_source"] == {"deezer": 2, "none": 1}
+    assert c["by_source"] == {"reccobeats": 2, "none": 1}
+    assert c["unknown_reasons"] == {"no_match": 1} and c["by_confidence"] == {"medium": 2}
 
 
 # ---------------- Spotify client safety + end-to-end with a fake HTTP ----------------
@@ -315,9 +221,7 @@ def make_client():
 
 
 def fake_resolver():
-    dz = FakeDeezer(by_isrc={"ISRC1": {"id": 1, "bpm": 150.0}, "ISRC2": {"id": 2, "bpm": 90.0},
-                             "ISRC3": {"id": 3, "bpm": 0}})
-    return Resolver(deezer=dz, workers=1)
+    return Resolver([FakeProvider("reccobeats", {"1": 150.0, "2": 90.0})])
 
 
 def test_execute_dry_run_creates_nothing():
@@ -325,6 +229,7 @@ def test_execute_dry_run_creates_nothing():
     res = core.execute("sort", f"https://open.spotify.com/playlist/{PID}?si=abc", Options(), client=c,
                        resolver=fake_resolver())
     assert [r["title"] for r in res["plans"][0]["rows"]] == ["Song2", "Song1", "Song3"]   # slow -> fast, unknown last
+    assert res["rows"][2]["reason"] == "reccobeats:no_match"
     assert len(res["skipped"]) == 2 and res["applied"] is False
     assert not [r for r in http.requests if r[0] in ("POST", "PUT", "DELETE", "PATCH")]
 
@@ -352,27 +257,27 @@ def test_apply_refuses_duplicate_name_and_source_modification():
 def test_scan_by_playlist_name():
     c, _ = make_client()
     c.playlist_info = lambda pid: {"id": pid, "name": "Other", "url": None}
-    c.playlist_tracks = lambda pid: ([tr("S", "Art", "ISRC1")], [])
+    c.playlist_tracks = lambda pid: ([tr("S", "Art", "ISRC1", tid="1")], [])
     res = core.execute("scan", "other", Options(), client=c, resolver=fake_resolver())
     assert res["coverage"]["with_bpm"] == 1
 
 
 # ---------------- MCP ----------------
-def test_mcp_dry_run_vs_confirm():
+def test_mcp_is_read_only_and_policy_gated(monkeypatch):
+    import datetime
     from spotify_bpm import mcp
     c, http = make_client()
-    core.build_resolver = lambda o: fake_resolver()
-    out = mcp.call_tool("sort", {"playlist": PID}, c)
-    assert out["applied"] is False and "DRY RUN" in out["note"]
-    assert not [r for r in http.requests if r[0] == "POST"]
-    out = mcp.call_tool("sort", {"playlist": PID, "confirm": True}, c)
-    assert out["applied"] and out["created"][0]["tracks"] == 3
-    out = mcp.call_tool("scan", {"playlist": PID, "confirm": True}, c)   # scan never writes
-    assert out["applied"] is False
+    monkeypatch.setattr(core, "build_resolver", lambda o: fake_resolver())
+    out = mcp.call_tool("sort", {"playlist": PID, "confirm": True}, c)      # confirm is ignored now
+    assert out["applied"] is False and "never writes" in out["note"]
+    assert not [r for r in http.requests if r[0] in ("POST", "PUT", "DELETE")]
     r = mcp.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
-    assert {t["name"] for t in r["result"]["tools"]} == {"playlists", "scan", "sort", "group", "split", "filter"}
-    r = mcp.handle({"jsonrpc": "2.0", "id": 2, "method": "initialize", "params": {}})
-    assert r["result"]["serverInfo"]["name"] == "spotify-bpm"
+    tools = r["result"]["tools"]
+    assert {t["name"] for t in tools} == {"playlists", "scan", "sort", "group", "split", "filter"}
+    assert all("confirm" not in t["inputSchema"].get("properties", {}) for t in tools)
+    import io
+    assert mcp.serve(io.StringIO(""), io.StringIO(), today=datetime.date(2027, 1, 7)) == 3
+    assert mcp.serve(io.StringIO(""), io.StringIO(), today=datetime.date(2027, 1, 6)) == 0
 
 
 # ---------------- auth ----------------
